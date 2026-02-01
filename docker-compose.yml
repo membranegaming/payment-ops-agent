@@ -1,0 +1,225 @@
+# Payment Operations Agent - Docker Compose
+# Complete development and production stack
+
+version: '3.8'
+
+services:
+  # ==========================================================================
+  # Payment Operations Agent
+  # ==========================================================================
+  agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: payment-agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # General
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - SIMULATION_MODE=${SIMULATION_MODE:-true}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      
+      # LLM Configuration (required in production)
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - LLM_PROVIDER=${LLM_PROVIDER:-openai}
+      - LLM_MODEL=${LLM_MODEL:-gpt-4}
+      
+      # Database
+      - REDIS_URL=redis://redis:6379/0
+      - POSTGRES_URL=postgresql://agent:agentpass@postgres:5432/payment_agent
+      
+      # Kafka
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_CONSUMER_GROUP=payment-agent
+      
+      # Gateway APIs (required in production)
+      - RAZORPAY_KEY_ID=${RAZORPAY_KEY_ID:-}
+      - RAZORPAY_KEY_SECRET=${RAZORPAY_KEY_SECRET:-}
+      - PAYU_MERCHANT_KEY=${PAYU_MERCHANT_KEY:-}
+      - PAYU_MERCHANT_SALT=${PAYU_MERCHANT_SALT:-}
+      - CASHFREE_APP_ID=${CASHFREE_APP_ID:-}
+      - CASHFREE_SECRET_KEY=${CASHFREE_SECRET_KEY:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - ./payment_agent/data:/app/payment_agent/data:ro
+    networks:
+      - agent-network
+
+  # ==========================================================================
+  # Redis - Caching and Real-time State
+  # ==========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: payment-agent-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    command: redis-server --appendonly yes
+    networks:
+      - agent-network
+
+  # ==========================================================================
+  # PostgreSQL - Persistent Storage
+  # ==========================================================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: payment-agent-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=agent
+      - POSTGRES_PASSWORD=agentpass
+      - POSTGRES_DB=payment_agent
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d payment_agent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agent-network
+
+  # ==========================================================================
+  # Kafka - Transaction Streaming (Optional)
+  # ==========================================================================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: payment-agent-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+    profiles:
+      - kafka
+    networks:
+      - agent-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: payment-agent-kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    depends_on:
+      - zookeeper
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    profiles:
+      - kafka
+    networks:
+      - agent-network
+
+  # ==========================================================================
+  # Prometheus - Metrics Collection
+  # ==========================================================================
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: payment-agent-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+    profiles:
+      - monitoring
+    networks:
+      - agent-network
+
+  # ==========================================================================
+  # Grafana - Visualization
+  # ==========================================================================
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: payment-agent-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./config/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    depends_on:
+      - prometheus
+    profiles:
+      - monitoring
+    networks:
+      - agent-network
+
+  # ==========================================================================
+  # Streamlit Dashboard (Optional)
+  # ==========================================================================
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    container_name: payment-agent-dashboard
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    environment:
+      - API_URL=http://agent:8000
+    depends_on:
+      - agent
+    profiles:
+      - dashboard
+    networks:
+      - agent-network
+
+# ==========================================================================
+# Networks
+# ==========================================================================
+networks:
+  agent-network:
+    driver: bridge
+
+# ==========================================================================
+# Volumes
+# ==========================================================================
+volumes:
+  redis-data:
+  postgres-data:
+  zookeeper-data:
+  kafka-data:
+  prometheus-data:
+  grafana-data:
